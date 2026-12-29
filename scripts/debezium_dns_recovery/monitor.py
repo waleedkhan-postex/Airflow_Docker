@@ -10,9 +10,10 @@ import logging
 import os
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.client import HTTPException
 from pathlib import Path
+from threading import Event, Lock
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -26,7 +27,7 @@ REQUEST_ERRORS = (OSError, HTTPException, ValueError)
 BACKOFF = (0, 30, 60)  # seconds before each of three possible restart requests
 POLL_SECONDS = 10
 VERIFY_POLLS = 12
-WATCH_SECONDS = 60
+WATCH_SECONDS = 10
 ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 
 Target = tuple[str, str]
@@ -204,31 +205,41 @@ def recover(client: Connect, task: Task) -> bool:
     return False
 
 
+def assess(target: Target, states: dict[int, str] | None, apply: bool,
+           blocked: set[Task], *, report: bool = True) -> tuple[bool, list[Task]]:
+    """Identify DNS failures and clear retry lockouts only on observed RUNNING."""
+    if states is None:
+        return True, []  # UNASSIGNED was already logged by read_status.
+    healthy = bool(states)
+    pending = []
+    for task_id, state in states.items():
+        if state == "UNASSIGNED":
+            continue
+        task = (*target, task_id)
+        if report:
+            logging.info("%s %s task=%d %s", *task, state)
+        if state == "RUNNING":
+            blocked.discard(task)
+        elif state == DNS_FAILED and apply and task not in blocked:
+            pending.append(task)
+        else:
+            healthy = False
+            if state == DNS_FAILED and report:
+                reason = "awaiting RUNNING" if task in blocked else "check only"
+                logging.warning("%s %s task=%d skipped (%s)", *task, reason)
+    return healthy, pending
+
+
 def scan(client: Connect, apply: bool, blocked: set[Task]) -> bool:
-    """Finish the full read-only inventory before starting any recovery."""
+    """Finish the full read-only inventory before starting any single-pass recovery."""
     healthy = True
     pending = []
     with ThreadPoolExecutor(max_workers=len(TARGETS)) as pool:
         inventory = list(pool.map(lambda target: read_status(client, target), TARGETS))
     for target, states in zip(TARGETS, inventory):
-        if states is None:
-            continue
-        if not states:
-            healthy = False
-        for task_id, state in states.items():
-            if state == "UNASSIGNED":
-                continue
-            task = (*target, task_id)
-            logging.info("%s %s task=%d %s", *task, state)
-            if state == "RUNNING":
-                blocked.discard(task)
-            elif state == DNS_FAILED and apply and task not in blocked:
-                pending.append(task)
-            else:
-                healthy = False
-                if state == DNS_FAILED:
-                    reason = "awaiting RUNNING" if task in blocked else "check only"
-                    logging.warning("%s %s task=%d skipped (%s)", *task, reason)
+        ok, tasks = assess(target, states, apply, blocked)
+        healthy &= ok
+        pending.extend(tasks)
 
     # Each recovery runs independently, including its backoff and status polling.
     with ThreadPoolExecutor(max_workers=len(TARGETS)) as pool:
@@ -240,20 +251,68 @@ def scan(client: Connect, apply: bool, blocked: set[Task]) -> bool:
     return healthy
 
 
-def run_once(client: Connect, state_file: Path) -> bool:
-    """Carry the watch loop's retry lockout across separate Airflow runs."""
-    blocked: set[Task] = set()
-    if state_file.exists():
-        saved = json.loads(state_file.read_text(encoding="utf-8"))
-        blocked = {(env, name, task_id) for env, name, task_id in saved}
+def load_blocked(state_file: Path | None) -> set[Task]:
+    if state_file is None or not state_file.exists():
+        return set()
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    return {(env, name, task_id) for env, name, task_id in saved}
 
-    # Check write access before issuing restarts. Publish only complete JSON.
+
+def save_blocked(state_file: Path, blocked: set[Task]) -> None:
     temporary = state_file.with_name(state_file.name + ".tmp")
-    with temporary.open("w", encoding="utf-8") as handle:
-        healthy = scan(client, True, blocked)
-        json.dump(sorted(blocked), handle)
+    temporary.write_text(json.dumps(sorted(blocked)), encoding="utf-8")
     temporary.replace(state_file)
+
+
+def run_once(client: Connect, state_file: Path) -> bool:
+    blocked = load_blocked(state_file)
+    save_blocked(state_file, blocked)  # Check write access before issuing restarts.
+    healthy = scan(client, True, blocked)
+    save_blocked(state_file, blocked)
     return healthy
+
+
+def watch(client: Connect, apply: bool, state_file: Path | None, stop: Event) -> None:
+    """One worker per connector so a timeout or recovery cannot delay other targets."""
+    blocked = load_blocked(state_file)
+    if state_file:
+        save_blocked(state_file, blocked)
+    lock = Lock()
+
+    def monitor(target: Target) -> None:
+        last_states = None
+        next_report = 0.0
+        while not stop.is_set():
+            started = time.monotonic()
+            states = read_status(client, target)
+            report = states != last_states or started >= next_report
+            if report:
+                last_states = states
+                next_report = started + 60
+            with lock:
+                before = blocked.copy()
+                _, pending = assess(target, states, apply, blocked, report=report)
+                if state_file and blocked != before:
+                    save_blocked(state_file, blocked)
+            # No lock is held during network calls, backoff, or verification.
+            for task in pending:
+                if not stop.is_set() and not recover(client, task):
+                    with lock:
+                        blocked.add(task)
+                        if state_file:
+                            save_blocked(state_file, blocked)
+            stop.wait(max(0, WATCH_SECONDS - (time.monotonic() - started)))
+
+    logging.info("Continuous DNS watch started for %d targets, polling every %ds",
+                 len(TARGETS), WATCH_SECONDS)
+    with ThreadPoolExecutor(max_workers=len(TARGETS)) as pool:
+        workers = [pool.submit(monitor, target) for target in TARGETS]
+        try:
+            # Surface a crashed worker so Airflow can relaunch the entire watcher.
+            for worker in as_completed(workers):
+                worker.result()
+        finally:
+            stop.set()
 
 
 def main() -> int:
@@ -261,22 +320,20 @@ def main() -> int:
     parser.add_argument("--apply", action="store_true",
                         help="Restart only FAILED tasks with UnknownHostException")
     parser.add_argument("--watch", action="store_true",
-                        help="Repeat scans 60 seconds after each completed pass")
+                        help=f"Poll each connector independently every {WATCH_SECONDS} seconds")
     parser.add_argument("--state-file", type=Path,
-                        help="Persist retry lockouts between single --apply runs")
+                        help="Persist retry lockouts across process restarts")
     args = parser.parse_args()
-    if args.state_file and (not args.apply or args.watch):
-        parser.error("--state-file requires --apply without --watch")
+    if args.state_file and not args.apply:
+        parser.error("--state-file requires --apply")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     client = Connect(settings())
+    if args.watch:
+        watch(client, args.apply, args.state_file, Event())
+        return 0
     if args.state_file:
         return 0 if run_once(client, args.state_file) else 1
-    blocked: set[Task] = set()
-    while True:
-        healthy = scan(client, args.apply, blocked)
-        if not args.watch:
-            return 0 if healthy else 1
-        time.sleep(WATCH_SECONDS)
+    return 0 if scan(client, args.apply, set()) else 1
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest.mock import Mock, call, patch
 
 from scripts.debezium_dns_recovery import monitor
@@ -130,3 +131,63 @@ class RecoveryTests(unittest.TestCase):
         self.states[monitor.TARGETS[0]] = DNS_FAILURE
         self.assertFalse(monitor.scan(self.client, False, set()))
         self.client.restart.assert_not_called()
+
+    def test_watcher_keeps_polling_while_another_target_recovers(self):
+        slow, fast = monitor.TARGETS[:2]
+        stop, recovering, polled = Event(), Event(), Event()
+        count = 0
+
+        def read(*target):
+            nonlocal count
+            if target == slow:
+                return DNS_FAILURE
+            if target == fast and recovering.is_set():
+                count += 1
+                if count == 1:
+                    raise TimeoutError
+                if count == 3:
+                    polled.set()
+            return status()
+
+        def recover(client, task):
+            recovering.set()
+            try:
+                self.assertTrue(polled.wait(2))
+                return True
+            finally:
+                stop.set()
+
+        self.client.status.side_effect = read
+        with patch.object(monitor, "recover", side_effect=recover) as recovery, \
+                patch.object(monitor, "WATCH_SECONDS", 0.01):
+            monitor.watch(self.client, True, self.path, stop)
+        recovery.assert_called_once_with(self.client, (*slow, 0))
+        self.assertGreaterEqual(count, 3)
+
+    def test_watcher_persists_lockout_and_keeps_checking_until_running(self):
+        stop = Event()
+        target = monitor.TARGETS[0]
+        observations = iter([DNS_FAILURE, DNS_FAILURE, status()])
+
+        def read(*key):
+            if key != target:
+                return status()
+            value = next(observations)
+            if value == status():
+                self.assertIn(target[1], self.path.read_text())
+                stop.set()
+            return value
+
+        self.client.status.side_effect = read
+        with patch.object(monitor, "recover", return_value=False) as recovery, \
+                patch.object(monitor, "WATCH_SECONDS", 0.01):
+            monitor.watch(self.client, True, self.path, stop)
+        recovery.assert_called_once_with(self.client, (*target, 0))
+        self.assertEqual(self.path.read_text(), "[]")
+
+    def test_watcher_surfaces_worker_crash_for_airflow_relaunch(self):
+        self.client.status.side_effect = RuntimeError("unexpected worker failure")
+        stop = Event()
+        with self.assertRaises(RuntimeError):
+            monitor.watch(self.client, True, self.path, stop)
+        self.assertTrue(stop.is_set())
