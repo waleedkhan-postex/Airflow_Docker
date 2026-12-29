@@ -1,0 +1,132 @@
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, call, patch
+
+from scripts.debezium_dns_recovery import monitor
+
+
+def status(state="RUNNING", trace="", connector="RUNNING"):
+    return {
+        "connector": {"state": connector},
+        "tasks": [{"id": 0, "state": state, "trace": trace}],
+    }
+
+
+DNS_FAILURE = status("FAILED", "Caused by: java.net.UnknownHostException: mysql")
+
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "blocked.json"
+        self.states = {target: status() for target in monitor.TARGETS}
+        self.client = Mock(spec=monitor.Connect)
+        self.client.status.side_effect = lambda *target: self.states[target]
+        sleep = patch.object(monitor.time, "sleep")
+        sleep.start()
+        self.addCleanup(sleep.stop)
+
+    def scan(self):
+        return monitor.run_once(self.client, self.path)
+
+    def test_only_the_six_requested_targets_are_checked(self):
+        self.assertTrue(self.scan())
+        expected = [
+            call(env, name)
+            for env in ("GREEN", "BLUE", "YELLOW")
+            for name in ("CC_group_1_v2", "FC_group_2_v2")
+        ]
+        self.assertCountEqual(self.client.status.call_args_list, expected)
+        self.client.restart.assert_not_called()
+
+    def test_restarts_only_dns_failures_even_if_another_environment_is_down(self):
+        first, second, third, fourth, fifth, sixth = monitor.TARGETS
+        self.states[first] = self.states[sixth] = DNS_FAILURE
+        self.states[second] = status("FAILED", "Access denied")
+        self.states[third] = status("FAILED", "UnknownHostException", "PAUSED")
+        self.states[fourth] = status("FAILED", "UnknownHostException", "FAILED")
+
+        def read(*target):
+            if target == fifth:
+                raise TimeoutError
+            return self.states[target]
+
+        def restart(env, name, task_id):
+            self.states[env, name] = status()
+
+        self.client.status.side_effect = read
+        self.client.restart.side_effect = restart
+        self.assertFalse(self.scan())
+        self.assertCountEqual(self.client.restart.call_args_list,
+                              [call(*first, 0), call(*sixth, 0)])
+
+    def test_rechecks_dns_failure_before_restart(self):
+        target = monitor.TARGETS[0]
+        observations = iter([DNS_FAILURE, status()])
+        self.client.status.side_effect = lambda *key: next(observations) if key == target else status()
+        self.assertTrue(self.scan())
+        self.client.restart.assert_not_called()
+
+    def test_unassigned_connectors_and_tasks_only_warn(self):
+        self.states["BLUE", "CC_group_1_v2"] = status("FAILED", "UnknownHostException", "UNASSIGNED")
+        self.states["BLUE", "FC_group_2_v2"] = {"connector": {"state": "UNASSIGNED"}, "tasks": []}
+        self.states["GREEN", "FC_group_2_v2"] = status("UNASSIGNED")
+        with self.assertLogs(level="WARNING") as logs:
+            self.assertTrue(self.scan())
+        self.assertEqual(len(logs.records), 3)
+        self.assertTrue(all(r.levelname == "WARNING" and "UNASSIGNED" in r.getMessage()
+                            for r in logs.records))
+        self.client.restart.assert_not_called()
+
+    def test_unassigned_during_recheck_or_verification_does_not_block(self):
+        target = monitor.TARGETS[0]
+        for before, unassigned in [([DNS_FAILURE], status(connector="UNASSIGNED")),
+                                   ([DNS_FAILURE, DNS_FAILURE], status("UNASSIGNED"))]:
+            with self.subTest(before=len(before)):
+                observations = iter([*before, unassigned])
+                self.client.status.side_effect = lambda *key: next(observations) if key == target else status()
+                self.client.restart.reset_mock()
+                with self.assertLogs(level="WARNING") as logs:
+                    self.assertTrue(self.scan())
+                self.assertIn("UNASSIGNED", logs.output[-1])
+                self.assertEqual(self.client.restart.call_count, len(before) - 1)
+                self.assertEqual(self.path.read_text(), "[]")
+
+    def test_unassigned_does_not_mask_a_status_error(self):
+        self.states[monitor.TARGETS[0]] = status("UNASSIGNED")
+        def read(*target):
+            if target == monitor.TARGETS[1]:
+                raise TimeoutError
+            return self.states[target]
+
+        self.client.status.side_effect = read
+        self.assertFalse(self.scan())
+        self.client.restart.assert_not_called()
+
+    def test_exhausted_retries_stay_blocked_until_running(self):
+        target = monitor.TARGETS[0]
+        self.states[target] = DNS_FAILURE
+        self.assertFalse(self.scan())
+        self.assertFalse(self.scan())
+        self.assertEqual(self.client.restart.call_args_list, [call(*target, 0)] * 3)
+        self.states[target] = status()
+        self.assertTrue(self.scan())
+        self.states[target] = DNS_FAILURE
+        self.client.restart.side_effect = lambda *_: self.states.update({target: status()})
+        self.assertTrue(self.scan())
+        self.assertEqual(self.client.restart.call_count, 4)
+
+    def test_restart_timeout_is_verified_before_retrying(self):
+        target = monitor.TARGETS[0]
+        observations = iter([DNS_FAILURE, DNS_FAILURE, status("RESTARTING"), status()])
+        self.client.status.side_effect = lambda *key: next(observations) if key == target else status()
+        self.client.restart.side_effect = TimeoutError
+        self.assertTrue(self.scan())
+        self.client.restart.assert_called_once_with(*target, 0)
+
+    def test_check_only_never_restarts(self):
+        self.states[monitor.TARGETS[0]] = DNS_FAILURE
+        self.assertFalse(monitor.scan(self.client, False, set()))
+        self.client.restart.assert_not_called()

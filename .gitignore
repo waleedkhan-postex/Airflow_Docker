@@ -45,3 +45,5 @@ plugins/__pycache__/
 scripts/.env
 scripts/**/.env
 scripts/exception_monitor/alerted_exceptions.json
+scripts/debezium_dns_recovery/blocked.json*
+scripts/debezium_alert/alerted.json*
