@@ -145,6 +145,7 @@ def send(webhook, text):
 
 
 def save(path, alerted):
+    path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(json.dumps(sorted(alerted)), encoding="utf-8")
     temporary.replace(path)
@@ -184,7 +185,7 @@ def deliver(config, webhook, pending, alerted, path):
     return False
 
 
-def run(config, notify=False, path=STATE_FILE):
+def run(config, notify=False, path=STATE_FILE, initial_path=None):
     webhook = (config.get("DEBEZIUM_GOOGLE_CHAT_WEBHOOK_URL")
                or config.get("GOOGLE_CHAT_WEBHOOK_V2_URL")
                or config.get("GOOGLE_CHAT_WEBHOOK_URL"))
@@ -192,22 +193,32 @@ def run(config, notify=False, path=STATE_FILE):
         logging.error("Configure an HTTPS Google Chat webhook")
         return False
     previous = set()
-    if notify and path.exists():
-        previous = {tuple(row) for row in json.loads(path.read_text(encoding="utf-8"))}
+    if notify:
+        # Only import legacy deliveries before the first save, even if newer history is empty.
+        source = path if path.exists() else initial_path
+        if source is not None and source.exists():
+            previous = {tuple(row) for row in json.loads(source.read_text(encoding="utf-8"))}
     current, unverified, complete = scan(config, previous)
     if not notify:
         return complete
 
     # Forget recovered failures even if a new alert cannot be delivered.
     alerted = (previous & current) | unverified
-    if alerted != previous or not path.exists():
+    pending = current - previous
+    # Check that history can be saved before sending any new notifications.
+    if pending or alerted != previous or not path.exists():
         save(path, alerted)
-    return deliver(config, webhook, current - previous, alerted, path) and complete
+    return deliver(config, webhook, pending, alerted, path) and complete
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--notify", action="store_true", help="Send alerts and persist delivery state")
+    parser.add_argument("--state-file", type=Path, default=STATE_FILE,
+                        help="Persist delivered alerts across runs")
+    parser.add_argument("--initial-state-file", type=Path,
+                        help="Import previous deliveries only if the state file is missing")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    raise SystemExit(0 if run(settings(), args.notify) else 1)
+    ok = run(settings(), notify=args.notify, path=args.state_file, initial_path=args.initial_state_file)
+    raise SystemExit(0 if ok else 1)
