@@ -40,6 +40,36 @@ class AlertTests(unittest.TestCase):
     def check(self):
         return monitor.run(self.config, notify=True, path=self.path)
 
+    def test_fresh_state_outside_read_only_scripts_sends_once(self):
+        scripts = self.path.parent / "scripts"
+        scripts.mkdir(mode=0o555)
+        legacy = scripts / "alerted.json"
+        state = self.path.parent / "logs" / ".state" / "debezium_alert" / "alerted.json"
+        self.data["BLUE"]["orders"] = entry("orders", task="FAILED")
+        for _ in range(2):
+            self.assertTrue(monitor.run(self.config, notify=True, path=state, initial_path=legacy))
+        self.post.assert_called_once()
+        self.assertIn("orders", state.read_text())
+        self.assertEqual(list(scripts.iterdir()), [])
+
+    def test_imports_existing_deliveries_only_until_new_state_exists(self):
+        legacy = self.path.parent / "legacy.json"
+        original = '[["BLUE", "orders", "task 3"]]'
+        legacy.write_text(original)
+        for task, expected_posts in (("FAILED", 0), ("RUNNING", 0), ("FAILED", 1)):
+            self.data["BLUE"]["orders"] = entry("orders", task=task)
+            self.assertTrue(monitor.run(self.config, notify=True, path=self.path, initial_path=legacy))
+            self.assertEqual(self.post.call_count, expected_posts)
+            self.assertTrue(self.path.exists())
+        self.assertEqual(legacy.read_text(), original)
+
+    def test_cannot_send_if_existing_history_is_unwritable(self):
+        self.path.write_text("[]")
+        self.data["BLUE"]["orders"] = entry("orders", task="FAILED")
+        with patch.object(monitor, "save", side_effect=PermissionError), self.assertRaises(PermissionError):
+            self.check()
+        self.post.assert_not_called()
+
     def test_discovers_unlisted_connectors_and_distinguishes_task_failures(self):
         self.data["YELLOW"]["orders"] = entry("orders", state="FAILED")
         self.data["GREEN"]["orders"] = entry("orders", task="FAILED")

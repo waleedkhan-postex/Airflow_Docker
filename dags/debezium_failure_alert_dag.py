@@ -17,7 +17,12 @@ with DAG(
     BashOperator(
         task_id="check_connectors_and_notify",
         cwd="/opt/airflow/scripts/debezium_alert",
-        bash_command="python -u monitor.py --notify",
+        # Persist delivery history on the writable logs mount alongside DNS recovery state.
+        bash_command=(
+            "python -u monitor.py --notify "
+            "--state-file /opt/airflow/logs/.state/debezium_alert/alerted.json "
+            "--initial-state-file alerted.json"
+        ),
         retries=0,  # The monitor rechecks failures before each Google Chat retry.
         execution_timeout=timedelta(minutes=6),
         do_xcom_push=False,
