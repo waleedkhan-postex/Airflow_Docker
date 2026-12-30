@@ -19,7 +19,12 @@ with DAG(
     BashOperator(
         task_id="recover_dns_failed_tasks",
         cwd="/opt/airflow/scripts/debezium_dns_recovery",
-        bash_command="exec python -u monitor.py --apply --watch --state-file blocked.json",
+        # The persistent logs mount is writable by the scheduler. Cleanup only removes *.log.
+        bash_command=(
+            "exec python -u monitor.py --apply --watch "
+            "--state-file /opt/airflow/logs/.state/debezium_dns_recovery/blocked.json "
+            "--initial-state-file blocked.json"
+        ),
         retries=0,
         execution_timeout=None,
         do_xcom_push=False,

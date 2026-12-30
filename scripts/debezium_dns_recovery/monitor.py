@@ -264,6 +264,13 @@ def save_blocked(state_file: Path, blocked: set[Task]) -> None:
     temporary.replace(state_file)
 
 
+def prepare_state_file(state_file: Path, initial: Path | None) -> None:
+    """Keep existing lockouts when moving state off the scripts mount."""
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    if initial and not state_file.exists() and initial.exists():
+        save_blocked(state_file, load_blocked(initial))
+
+
 def run_once(client: Connect, state_file: Path) -> bool:
     blocked = load_blocked(state_file)
     save_blocked(state_file, blocked)  # Check write access before issuing restarts.
@@ -323,10 +330,16 @@ def main() -> int:
                         help=f"Poll each connector independently every {WATCH_SECONDS} seconds")
     parser.add_argument("--state-file", type=Path,
                         help="Persist retry lockouts across process restarts")
+    parser.add_argument("--initial-state-file", type=Path,
+                        help="Import previous lockouts only if the state file is missing")
     args = parser.parse_args()
     if args.state_file and not args.apply:
         parser.error("--state-file requires --apply")
+    if args.initial_state_file and not args.state_file:
+        parser.error("--initial-state-file requires --state-file")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if args.state_file:
+        prepare_state_file(args.state_file, args.initial_state_file)
     client = Connect(settings())
     if args.watch:
         watch(client, args.apply, args.state_file, Event())

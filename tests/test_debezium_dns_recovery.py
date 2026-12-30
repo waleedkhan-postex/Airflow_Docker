@@ -32,6 +32,31 @@ class RecoveryTests(unittest.TestCase):
     def scan(self):
         return monitor.run_once(self.client, self.path)
 
+    def test_new_state_directory_does_not_require_writable_scripts(self):
+        scripts = self.path.parent / "scripts"
+        scripts.mkdir(mode=0o555)
+        legacy = scripts / "blocked.json"
+        state = self.path.parent / "logs" / ".state" / "debezium_dns_recovery" / "blocked.json"
+        monitor.prepare_state_file(state, legacy)
+        self.assertTrue(monitor.run_once(self.client, state))
+        self.assertEqual(state.read_text(), "[]")
+        self.assertEqual(list(scripts.iterdir()), [])
+
+    def test_imports_old_lockouts_once_and_preserves_cleared_state(self):
+        target = monitor.TARGETS[0]
+        self.states[target] = DNS_FAILURE
+        blocked = {(*target, 0)}
+        monitor.save_blocked(self.path, blocked)
+        state = self.path.parent / "state" / "blocked.json"
+        monitor.prepare_state_file(state, self.path)
+        self.assertFalse(monitor.run_once(self.client, state))
+        self.client.restart.assert_not_called()
+        self.states[target] = status()
+        self.assertTrue(monitor.run_once(self.client, state))
+        monitor.prepare_state_file(state, self.path)
+        self.assertEqual(monitor.load_blocked(state), set())
+        self.assertEqual(monitor.load_blocked(self.path), blocked)
+
     def test_only_the_six_requested_targets_are_checked(self):
         self.assertTrue(self.scan())
         expected = [
